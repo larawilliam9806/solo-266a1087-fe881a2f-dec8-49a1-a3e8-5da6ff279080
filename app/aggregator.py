@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 
 from .config import TaskConfig
-from .schemas import SubmissionRequest
+from .schemas import Int8DecodeError, SubmissionRequest, decode_int8_gradient
 
 
 class SubmissionError(Exception):
@@ -131,17 +131,11 @@ class GradientAggregator:
             if req.overflow:
                 return self._handle_overflow(req)
 
-            if req.gradient is None:
+            if req.gradient is not None and req.gradient_int8 is not None:
                 raise SubmissionError(
-                    "missing_gradient",
-                    "gradient is required when overflow is false",
-                    status_code=422,
-                )
-            if len(req.gradient) != self._config.shard_size:
-                raise SubmissionError(
-                    "bad_gradient_length",
-                    f"gradient shard must have length {self._config.shard_size}, "
-                    f"got {len(req.gradient)}",
+                    "ambiguous_gradient",
+                    "submit either 'gradient' (float) or 'gradient_int8' "
+                    "(int8), never both",
                     status_code=422,
                 )
             if req.sample_count <= 0:
@@ -153,19 +147,73 @@ class GradientAggregator:
 
             if key in self._buffer:
                 # First-wins: a retransmission is acknowledged but never
-                # overwrites the already-counted shard.
+                # overwrites the already-counted shard, so the original
+                # float/int8 encoding is retained as well.
                 return self._accepted_response(duplicate=True)
 
-            gradient = np.asarray(req.gradient, dtype=np.float64)
-            if not np.all(np.isfinite(gradient)):
-                raise SubmissionError(
-                    "non_finite_gradient",
-                    "gradient contains NaN or infinite values",
-                    status_code=422,
-                )
-
+            gradient = self._decode_shard(req)
             self._buffer[key] = (gradient, req.sample_count)
             return self._maybe_advance()
+
+    def _decode_shard(self, req: SubmissionRequest) -> np.ndarray:
+        """Validate one shard and materialize it as a finite float64 array.
+
+        Float shards are taken as-is; int8 shards are reconstructed from the
+        Base64 signed bytes and the reported scale. Both paths converge on
+        the same float64 buffer entry, so downstream aggregation is encoding
+        agnostic and the two encodings can be mixed within one step.
+        """
+        shard_size = self._config.shard_size
+
+        if req.gradient_int8 is not None:
+            if req.scale is None:
+                raise SubmissionError(
+                    "missing_scale",
+                    "scale is required when gradient_int8 is submitted",
+                    status_code=422,
+                )
+            if not np.isfinite(req.scale) or req.scale <= 0:
+                raise SubmissionError(
+                    "bad_scale",
+                    "scale must be a finite positive number",
+                    status_code=422,
+                )
+            try:
+                decoded = decode_int8_gradient(req.gradient_int8, shard_size)
+            except Int8DecodeError as exc:
+                raise SubmissionError(
+                    exc.code, str(exc), status_code=422
+                ) from exc
+            gradient = decoded * req.scale
+        elif req.gradient is not None:
+            if req.scale is not None:
+                raise SubmissionError(
+                    "unexpected_scale",
+                    "'scale' is only valid together with 'gradient_int8'",
+                    status_code=422,
+                )
+            if len(req.gradient) != shard_size:
+                raise SubmissionError(
+                    "bad_gradient_length",
+                    f"gradient shard must have length {shard_size}, "
+                    f"got {len(req.gradient)}",
+                    status_code=422,
+                )
+            gradient = np.asarray(req.gradient, dtype=np.float64)
+        else:
+            raise SubmissionError(
+                "missing_gradient",
+                "gradient or gradient_int8 is required when overflow is false",
+                status_code=422,
+            )
+
+        if not np.all(np.isfinite(gradient)):
+            raise SubmissionError(
+                "non_finite_gradient",
+                "decoded gradient contains NaN or infinite values",
+                status_code=422,
+            )
+        return gradient
 
     def _validate_identifiers(self, req: SubmissionRequest) -> None:
         if not 0 <= req.card_id < self._config.num_cards:

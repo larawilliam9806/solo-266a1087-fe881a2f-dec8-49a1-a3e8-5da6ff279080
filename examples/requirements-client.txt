@@ -1,0 +1,4 @@
+# Dependencies for examples/training_client.py (the service image does not
+# need these; install only on the training side).
+requests==2.34.2
+numpy==2.4.6

@@ -4,6 +4,10 @@
 收齐所有卡的所有分片后，按样本数加权做一次 SGD 更新。任一卡上报当前步梯度溢出，
 整步在所有卡上跳过，权重不变。
 
+为减少大分片的上行流量，`/submit` 支持可选的 **int8 上报**：分片以 Base64 有符号字节
+加缩放系数传输，服务端解码为 `scale × int8` 后照常按样本数加权聚合；同一步内浮点与
+int8 分片可以混用。
+
 纯 Python 实现：FastAPI + NumPy，无外部数据库，状态全部在进程内存中。
 
 ## 语义约定
@@ -11,13 +15,15 @@
 | 主题 | 行为 |
 | --- | --- |
 | 乱序 | 上报可任意乱序，按 `(step, card_id, shard_id)` 归位 |
-| 重传 | 同一卡同一片只计一次；重复上报返回 `duplicate`，先到的内容生效（first-wins） |
+| 重传 | 同一卡同一片只计一次；重复上报返回 `duplicate`，先到的内容生效（first-wins），与浮点/int8 编码无关 |
 | 溢出 | 任一卡对当前步上报 `overflow=true`：清空本步缓冲、权重不变、立即推进到下一步 |
 | 迟到旧步 | 属于旧步的普通分片一律拒绝（`409 stale_step`）；被跳过步的溢出通知保持幂等 |
 | 未来步 | 上报步号大于当前步，拒绝（`409 future_step`），不影响当前状态 |
 | 内存上限 | 内存只保留当前步的分片，最多 `num_cards × num_shards` 条；步进时整批释放 |
 | 权重发布 | 每次 SGD 更新构造不可变新版本并原子切换；跳过步不发布新版本 |
 | 下载快照 | `/weights` 在请求开始时拷贝当前最新整版权重，之后更新立即发布，无须等下载结束 |
+| int8 上报 | `gradient_int8`（Base64 有符号字节，每元素一字节）+ 正 `scale`；解码为 `scale × int8` 后与浮点分片走同一条聚合路径，同一步可混用 |
+| int8 残差 | 训练端量化前先叠加同卡同一片的旧残差，量化输入减去解码值作为本次残差；权重发布后才结转，溢出跳步保留旧残差，同一步最多结转一次 |
 
 加权聚合（每个分片独立计算）：
 
@@ -73,7 +79,7 @@ AGG_CONFIG_PATH=config/task.json uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 上报一个梯度分片或一次溢出通知。
 
-普通分片：
+普通分片（浮点，向后兼容）：
 
 ```json
 {
@@ -85,7 +91,29 @@ AGG_CONFIG_PATH=config/task.json uvicorn app.main:app --host 0.0.0.0 --port 8000
 }
 ```
 
-溢出通知（`gradient` / `sample_count` 可省略）：
+int8 分片（可选，省上行流量）：
+
+```json
+{
+  "step": 0,
+  "card_id": 2,
+  "shard_id": 0,
+  "sample_count": 128,
+  "gradient_int8": "gfw=",
+  "scale": 0.001023622
+}
+```
+
+- `gradient_int8`：标准 Base64 编码的**有符号 int8 原始字节**，每元素一个字节（补码），
+  解码后长度必须等于 `shard_size`
+- `scale`：正的有限浮点数；服务端重建 `gradient = scale × int8_bytes`（float64）
+- 两种编码二选一：同时给 `gradient` 和 `gradient_int8` 返回 `422 ambiguous_gradient`；
+  int8 缺 `scale` 返回 `422 missing_scale`；`scale ≤ 0` 或非有限返回 `422 bad_scale`；
+  浮点分片带 `scale` 返回 `422 unexpected_scale`；Base64 非法返回 `422 bad_int8_encoding`；
+  解码长度不符返回 `422 bad_gradient_length`
+- 解码后的分片与浮点分片共用同一缓冲与加权逻辑，**同一步可混用**，first-wins 规则不变
+
+溢出通知（`gradient` / `gradient_int8` / `sample_count` 可省略）：
 
 ```json
 { "step": 0, "card_id": 2, "shard_id": 0, "overflow": true }
@@ -139,6 +167,28 @@ AGG_CONFIG_PATH=config/task.json uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 存活探针，附带当前步与版本摘要。
 
+## 训练端 int8 残差协议
+
+`examples/training_client.py` 全部用 int8 上报，并在训练侧维护每卡每片的残差：
+
+1. 量化前，把同卡同一片从上一步结转的**旧残差**叠加到本步梯度上，作为量化输入；
+2. 按无符号对称刻度 `scale = max|x| / 127` 量化到 `[-127, 127]` 的有符号字节，
+   **量化输入减去服务端解码值**（`scale × int8`）作为本次残差暂存；
+3. 通过 `/submit` 或 `/status` 确认本步**已发布**（出现新的权重版本）后，才把暂存残差
+   结转到下一步；若本步因溢出**跳过**，则丢弃暂存残差、保留旧残差；
+4. 同一卡同一片每步只量化一次，因此残差**同一步最多结转一次**；
+5. 上报超时需要重试时，**沿用原报文逐字重传**——客户端不为重传重新量化，也不缓存
+   全精度梯度；重传命中 first-wins（`duplicate`）或步进后的 `stale_step` 都视为已确认；
+6. 客户端必须通过 `/submit` 的终态响应（`updated` / `skipped`）或轮询 `/status`
+   确认本步发布或跳过后，才发送下一步的任何分片。
+
+客户端依赖（服务镜像不需要）：
+
+```bash
+pip install -r examples/requirements-client.txt
+python examples/training_client.py http://localhost:8000
+```
+
 ## 测试
 
 ```bash
@@ -148,18 +198,22 @@ python3 -m pytest tests/ -v
 
 覆盖：完整加权更新、乱序、重传幂等/first-wins、并发重传、溢出全卡跳过、
 溢出通知竞态、迟到旧步无效、未来步拒绝、参数校验、权重快照隔离、npy 下载、
-配置加载与校验。
+配置加载与校验，以及 int8 解码、纯 int8/浮点混聚、int8 重传 first-wins、
+int8 校验错误码、客户端残差结转/溢出保留/同步一次/超时原文重传。
 
 ## 目录结构
 
 ```
 app/
   config.py       本地配置加载与校验
-  schemas.py      请求模型
-  aggregator.py   聚合核心（内存状态、加权 SGD、溢出/跳步）
+  schemas.py      请求模型与 int8 Base64 解码
+  aggregator.py   聚合核心（内存状态、加权 SGD、溢出/跳步、int8/浮点混用）
   main.py         FastAPI 路由与异常处理
 config/task.json  单任务配置
-tests/            pytest 测试
+examples/
+  training_client.py        int8 上报 + 残差结转的示例训练客户端
+  requirements-client.txt   客户端依赖（requests/numpy）
+tests/            pytest 测试（含 int8 服务端与客户端残差协议用例）
 Dockerfile
 docker-compose.yml
 ```
